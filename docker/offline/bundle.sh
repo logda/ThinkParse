@@ -7,9 +7,9 @@
 #        CONTROL_IMAGE, MCP_IMAGE, POSTGRES_IMAGE, DOCKER_PLATFORM (e.g. linux/amd64,
 #        empty = host arch; set when the target host differs from the build machine),
 #        DIST_DIR (stage dir + images.tar; default <repo>/dist),
-#        ARCHIVE_DIR (final tar.gz dir; default DIST_DIR; CI puts the two on different disks),
-#        OFFLINE_PRUNE_IMAGES=1 (drop the bundled images from the local store right after
-#        docker save; for throwaway CI hosts only)
+#        ARCHIVE_DIR (final tar.gz dir; default DIST_DIR; may be on another disk),
+#        OFFLINE_PRUNE_IMAGES=1 (drop the BuildKit cache before docker save and
+#        the bundled images right after it; for throwaway CI hosts only)
 #
 # Bundle layout (the compose-relative paths match the repo so the copied
 # Makefile's compose-* targets work unchanged on the target host):
@@ -107,6 +107,10 @@ if [ "$SKIP_BUILD" -eq 0 ]; then
 		CONTROL_IMAGE=$CONTROL_IMAGE MCP_IMAGE=$MCP_IMAGE \
 		MINERU_VERSION=$MINERU_VERSION MINERU_GPU_TIER=$MINERU_GPU_TIER \
 		DOCKER_PLATFORM=$DOCKER_PLATFORM
+	# BuildKit keeps its own copy of the layer blobs next to the image store.
+	# On a throwaway CI host that copy is dead weight once the images are
+	# tagged; dropping it here takes a large chunk off the save's disk peak.
+	if [ "$OFFLINE_PRUNE_IMAGES" -eq 1 ]; then docker builder prune -af >/dev/null; fi
 fi
 # docker pull --platform retags a same-tag image of the other architecture.
 image_present "$POSTGRES_IMAGE" || docker pull $PULL_FLAGS "$POSTGRES_IMAGE"

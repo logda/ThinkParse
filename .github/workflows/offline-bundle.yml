@@ -6,10 +6,12 @@ name: Offline bundle
 #     runners and land as <=1.9GB parts on that tag's draft Release.
 #   - workflow_dispatch: one type, lands on the throwaway draft Release
 #     `offline-ci` (deleted and recreated on every run).
-# Every bundle job needs the runner's second disk at /mnt for the Docker
-# store: the standard runner's root disk (~14GB) cannot hold a 30GB image
-# plus its tar. Standard runners are free for public repositories; do not
-# switch to larger runners, those are billed.
+# The ubuntu-24.04 runner is a single ~145GB disk (about 110GB free after
+# the cleanup step). A gpu bundle peaks at roughly image store + images.tar
+# (BuildKit's own layer copy is pruned before the save, the images themselves
+# right after), so every job starts with a free-space guard. Standard runners
+# are free for public repositories; do not switch to larger runners, those are
+# billed.
 
 on:
   push:
@@ -77,7 +79,12 @@ jobs:
             types="[\"$INPUT_TYPE\"]"
             release_tag=offline-ci
             # Throwaway release for ad-hoc runs: start empty so parts never pile up.
-            gh release delete "$release_tag" --yes >/dev/null 2>&1 || true
+            # By id from the release list: the get-by-tag endpoint never returns
+            # drafts, so `gh release delete <tag>` would silently miss it.
+            for id in $(gh api "repos/$GITHUB_REPOSITORY/releases" --paginate \
+              --jq ".[] | select(.tag_name == \"$release_tag\") | .id"); do
+              gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/$id"
+            done
             gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/refs/tags/$release_tag" >/dev/null 2>&1 || true
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
@@ -94,8 +101,11 @@ jobs:
           VERSION: ${{ steps.meta.outputs.version }}
           GH_TOKEN: ${{ github.token }}
         run: |
-          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            echo "release $RELEASE_TAG already exists"
+          # The release list (not get-by-tag) is what shows drafts to a writer.
+          existing=$(gh api "repos/$GITHUB_REPOSITORY/releases" --paginate \
+            --jq "[.[] | select(.tag_name == \"$RELEASE_TAG\")] | length")
+          if [ "$existing" -gt 0 ]; then
+            echo "release $RELEASE_TAG already exists; the bundle jobs append to it"
             exit 0
           fi
           set -- create "$RELEASE_TAG" --draft --title "ThinkParse offline bundles $VERSION" \
@@ -127,19 +137,12 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq pigz
 
-      - name: Move the Docker store to the second disk
+      - name: Check free disk space
         run: |
-          mountpoint -q /mnt || { echo "::error::this runner has no second disk at /mnt; re-run the job"; exit 1; }
-          avail_gb=$(df -BG --output=avail /mnt | tail -1 | tr -dc 0-9)
-          [ "$avail_gb" -ge 40 ] || { echo "::error::/mnt has only ${avail_gb}GB free; a gpu bundle needs about 40GB. Re-run the job."; exit 1; }
-          sudo systemctl stop docker.socket docker containerd
-          for d in docker containerd; do
-            sudo mkdir -p "/mnt/$d"
-            sudo mount --bind "/mnt/$d" "/var/lib/$d"
-          done
-          sudo systemctl start containerd docker
-          docker info --format 'Docker Root Dir: {{.DockerRootDir}}'
-          df -h / /mnt
+          avail_gb=$(df -BG --output=avail / | tail -1 | tr -dc 0-9)
+          [ "$avail_gb" -ge 80 ] || { echo "::error::only ${avail_gb}GB free on /; a gpu bundle needs about 80GB. Re-run the job."; exit 1; }
+          df -h /
+          docker info --format 'Docker Root Dir: {{.DockerRootDir}} Server: {{.ServerVersion}}'
 
       - name: Map bundle type to ENGINE / MINERU_GPU_TIER
         id: map
@@ -161,34 +164,34 @@ jobs:
           TIER: ${{ steps.map.outputs.tier }}
         run: |
           mkdir -p dist
-          DIST_DIR="$GITHUB_WORKSPACE/dist" ARCHIVE_DIR=/mnt/dist \
           make offline-bundle ENGINE="$ENGINE" MINERU_GPU_TIER="$TIER" OFFLINE_VERSION="$VERSION" \
             2>&1 | tee dist/offline-bundle.log
 
       - name: Disk usage
         if: always()
         run: |
-          df -h / /mnt
+          df -h /
           docker system df || true
 
       - name: Split into <=1.9GB parts and checksum
         run: |
-          mkdir -p /mnt/upload
-          archive=$(ls /mnt/dist/thinkparse-offline-*.tar.gz)
+          upload="$RUNNER_TEMP/upload"
+          mkdir -p "$upload"
+          archive=$(ls dist/thinkparse-offline-*.tar.gz)
           name=$(basename "$archive")
           # exact member name: the archive holds one top-level dir (bundle.sh packs -C dist "<name>")
-          tar -xzOf "$archive" "${name%.tar.gz}/MANIFEST.txt" > "/mnt/upload/$name.MANIFEST.txt"
-          split -b 1900m -d -a 2 "$archive" "/mnt/upload/$name.part-"
-          (cd /mnt/dist && sha256sum "$name") > "/mnt/upload/$name.sha256"
-          (cd /mnt/upload && sha256sum "$name".part-* > "$name.SHA256SUMS")
-          cp dist/offline-bundle.log "/mnt/upload/$name.build.log"
+          tar -xzOf "$archive" "${name%.tar.gz}/MANIFEST.txt" > "$upload/$name.MANIFEST.txt"
+          split -b 1900m -d -a 2 "$archive" "$upload/$name.part-"
+          (cd dist && sha256sum "$name") > "$upload/$name.sha256"
+          (cd "$upload" && sha256sum "$name".part-* > "$name.SHA256SUMS")
+          cp dist/offline-bundle.log "$upload/$name.build.log"
           rm "$archive"
           {
             echo "### $name"
             echo '```'
-            cat "/mnt/upload/$name.MANIFEST.txt"
+            cat "$upload/$name.MANIFEST.txt"
             echo '```'
-            (cd /mnt/upload && ls -lh)
+            (cd "$upload" && ls -lh)
             echo "Reassemble and verify on the target host:"
             echo '```sh'
             echo "cat $name.part-* > $name"
@@ -196,7 +199,7 @@ jobs:
             echo "sha256sum -c $name.sha256       # whole archive"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
-          ls -lh /mnt/upload
+          ls -lh "$upload"
 
       - name: Upload parts to the draft release
         uses: softprops/action-gh-release@v2
@@ -205,4 +208,4 @@ jobs:
           draft: true
           make_latest: false
           fail_on_unmatched_files: true
-          files: /mnt/upload/*
+          files: ${{ runner.temp }}/upload/*

@@ -128,7 +128,7 @@ make compose-up-offline ENGINE=<COMPOSE_PROFILES 的值>
 
 四种包目录结构相同，差别只在 `MANIFEST.txt` 的 `compose_profiles` / `mineru_gpu_tier` 和预填的 `.env.example`，装载后按上表选 `ENGINE` 启动即可。只想补一种类型时，在 Actions 页面手动 Run workflow 选 `type`，产物挂到草稿 Release `offline-ci`（每次运行清空重建）。
 
-公开仓库的标准 runner 不限时；不要把 `runs-on` 换成 larger runner，那要计费。每个 job 要求 runner 的第二块盘 `/mnt` 至少 40GB 可用，不满足时 job 会直接报错退出，重跑即可。草稿 Release 只有仓库写权限的人能下载，交付前先 Publish。
+公开仓库的标准 runner 不限时；不要把 `runs-on` 换成 larger runner，那要计费。runner 是单块约 145GB 的盘，`gpu` 包峰值约占 60–80GB（镜像存储 + `images.tar`，构建缓存和已导出的镜像会及时清掉），每个 job 开始前要求根盘至少 80GB 可用，不满足时直接报错退出，重跑即可。草稿 Release 只有仓库写权限的人能下载，交付前先 Publish。
 
 以 `gpu-standard` 为例（Release 页有每个分片的直链，网络差时可用 `aria2c -x16 -s16 -c` 逐片断点续传）：
 
