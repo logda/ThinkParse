@@ -1,0 +1,208 @@
+name: Offline bundle
+
+# Builds the offline delivery bundles on GitHub-hosted runners (native amd64,
+# datacenter bandwidth) instead of a developer machine. Two ways in:
+#   - push a `v*` tag: all four bundle types build in parallel on separate
+#     runners and land as <=1.9GB parts on that tag's draft Release.
+#   - workflow_dispatch: one type, lands on the throwaway draft Release
+#     `offline-ci` (deleted and recreated on every run).
+# Every bundle job needs the runner's second disk at /mnt for the Docker
+# store: the standard runner's root disk (~14GB) cannot hold a 30GB image
+# plus its tar. Standard runners are free for public repositories; do not
+# switch to larger runners, those are billed.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      type:
+        description: Bundle type
+        type: choice
+        options: [gpu-standard, gpu-basic, cpu, external]
+        default: gpu-standard
+      version:
+        description: "Version label (default: git describe)"
+        type: string
+        required: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: offline-bundle
+  cancel-in-progress: false
+
+env:
+  # The runner has no .env, so the Makefile would already default to these;
+  # set them anyway so the job does not depend on that default.
+  MINERU_DOWNLOAD_SOURCE: huggingface
+  PIP_INDEX_URL: https://pypi.org/simple
+  OFFLINE_PRUNE_IMAGES: "1"
+
+# bash + pipefail: the build step pipes make into tee and must still fail
+# when make fails.
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  prepare:
+    name: Prepare release
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      types: ${{ steps.meta.outputs.types }}
+      release_tag: ${{ steps.meta.outputs.release_tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Compute version, bundle types and release tag
+        id: meta
+        env:
+          EVENT: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TYPE: ${{ inputs.type }}
+          INPUT_VERSION: ${{ inputs.version }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "$EVENT" = push ]; then
+            version="$REF_NAME"
+            types='["gpu-standard","gpu-basic","cpu","external"]'
+            release_tag="$REF_NAME"
+          else
+            version="${INPUT_VERSION:-$(git describe --tags --always)}"
+            types="[\"$INPUT_TYPE\"]"
+            release_tag=offline-ci
+            # Throwaway release for ad-hoc runs: start empty so parts never pile up.
+            gh release delete "$release_tag" --yes >/dev/null 2>&1 || true
+            gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/refs/tags/$release_tag" >/dev/null 2>&1 || true
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "types=$types" >> "$GITHUB_OUTPUT"
+          echo "release_tag=$release_tag" >> "$GITHUB_OUTPUT"
+          echo "version=$version types=$types release_tag=$release_tag"
+
+      # Created before the matrix runs so the bundle jobs only append files
+      # to it; four jobs racing to create the same release would fail.
+      - name: Create the draft release
+        env:
+          EVENT: ${{ github.event_name }}
+          RELEASE_TAG: ${{ steps.meta.outputs.release_tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            echo "release $RELEASE_TAG already exists"
+            exit 0
+          fi
+          set -- create "$RELEASE_TAG" --draft --title "ThinkParse offline bundles $VERSION" \
+            --notes "Offline bundles for $VERSION, built by GitHub Actions run $GITHUB_RUN_ID. One set of parts per bundle type; reassemble and verify as described in docs/deployment.zh.md."
+          [ "$EVENT" = push ] || set -- "$@" --target "$GITHUB_SHA"
+          gh release "$@"
+
+  bundle:
+    name: Bundle ${{ matrix.type }}
+    needs: prepare
+    runs-on: ubuntu-24.04 # pinned: 26.04 ships Docker 29, whose image store keeps every layer twice
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        type: ${{ fromJson(needs.prepare.outputs.types) }}
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Free root disk, install pigz
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo docker image prune -af
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq pigz
+
+      - name: Move the Docker store to the second disk
+        run: |
+          mountpoint -q /mnt || { echo "::error::this runner has no second disk at /mnt; re-run the job"; exit 1; }
+          avail_gb=$(df -BG --output=avail /mnt | tail -1 | tr -dc 0-9)
+          [ "$avail_gb" -ge 40 ] || { echo "::error::/mnt has only ${avail_gb}GB free; a gpu bundle needs about 40GB. Re-run the job."; exit 1; }
+          sudo systemctl stop docker.socket docker containerd
+          for d in docker containerd; do
+            sudo mkdir -p "/mnt/$d"
+            sudo mount --bind "/mnt/$d" "/var/lib/$d"
+          done
+          sudo systemctl start containerd docker
+          docker info --format 'Docker Root Dir: {{.DockerRootDir}}'
+          df -h / /mnt
+
+      - name: Map bundle type to ENGINE / MINERU_GPU_TIER
+        id: map
+        run: |
+          TYPE="${{ matrix.type }}"
+          case "$TYPE" in
+            gpu-*) ENGINE=gpu; TIER="${TYPE#gpu-}" ;;
+            cpu) ENGINE=cpu; TIER=standard ;;
+            external) ENGINE=""; TIER=standard ;;
+          esac
+          echo "engine=$ENGINE" >> "$GITHUB_OUTPUT"
+          echo "tier=$TIER" >> "$GITHUB_OUTPUT"
+
+      # Plain `docker build` through the Makefile: images must land in the
+      # daemon for `docker save`, so no setup-buildx-action here.
+      - name: Build the bundle
+        env:
+          ENGINE: ${{ steps.map.outputs.engine }}
+          TIER: ${{ steps.map.outputs.tier }}
+        run: |
+          mkdir -p dist
+          DIST_DIR="$GITHUB_WORKSPACE/dist" ARCHIVE_DIR=/mnt/dist \
+          make offline-bundle ENGINE="$ENGINE" MINERU_GPU_TIER="$TIER" OFFLINE_VERSION="$VERSION" \
+            2>&1 | tee dist/offline-bundle.log
+
+      - name: Disk usage
+        if: always()
+        run: |
+          df -h / /mnt
+          docker system df || true
+
+      - name: Split into <=1.9GB parts and checksum
+        run: |
+          mkdir -p /mnt/upload
+          archive=$(ls /mnt/dist/thinkparse-offline-*.tar.gz)
+          name=$(basename "$archive")
+          # exact member name: the archive holds one top-level dir (bundle.sh packs -C dist "<name>")
+          tar -xzOf "$archive" "${name%.tar.gz}/MANIFEST.txt" > "/mnt/upload/$name.MANIFEST.txt"
+          split -b 1900m -d -a 2 "$archive" "/mnt/upload/$name.part-"
+          (cd /mnt/dist && sha256sum "$name") > "/mnt/upload/$name.sha256"
+          (cd /mnt/upload && sha256sum "$name".part-* > "$name.SHA256SUMS")
+          cp dist/offline-bundle.log "/mnt/upload/$name.build.log"
+          rm "$archive"
+          {
+            echo "### $name"
+            echo '```'
+            cat "/mnt/upload/$name.MANIFEST.txt"
+            echo '```'
+            (cd /mnt/upload && ls -lh)
+            echo "Reassemble and verify on the target host:"
+            echo '```sh'
+            echo "cat $name.part-* > $name"
+            echo "sha256sum -c $name.SHA256SUMS   # parts"
+            echo "sha256sum -c $name.sha256       # whole archive"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          ls -lh /mnt/upload
+
+      - name: Upload parts to the draft release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          draft: true
+          make_latest: false
+          fail_on_unmatched_files: true
+          files: /mnt/upload/*

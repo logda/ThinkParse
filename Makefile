@@ -7,7 +7,8 @@ SHELL := /bin/sh
 .PHONY: help install install-mcp lint lint-mcp lint-fix test test-mcp \
         test-mcp-integration ci docker-build-control docker-build-mcp \
         docker-build-mineru-cpu docker-build-mineru-gpu env compose-up \
-        compose-down compose-logs compose-ps clean
+        compose-up-offline compose-down compose-logs compose-ps clean \
+        offline-bundle offline-clean
 
 PYTHON := $(if $(wildcard .venv/bin/python),.venv/bin/python,python3)
 UV ?= uv
@@ -25,6 +26,25 @@ CONTROL_IMAGE ?= thinkparse-control:2.0
 MCP_IMAGE ?= thinkparse-mcp:0.1.0
 MINERU_VERSION ?= 4.0.10
 MINERU_GPU_TIER ?= standard
+POSTGRES_IMAGE ?= postgres:16
+# Target platform for docker-build-* and offline bundles. Empty = the host's
+# own architecture. Set it when the bundle runs on another architecture than
+# the build machine, e.g. built on an Apple Silicon Mac for a Linux x86_64 host:
+#   make offline-bundle DOCKER_PLATFORM=linux/amd64
+DOCKER_PLATFORM ?=
+DOCKER_BUILD_FLAGS := $(if $(DOCKER_PLATFORM),--platform $(DOCKER_PLATFORM),)
+
+# Build sources: the same keys docker-compose.yml reads from .env, so
+# `make docker-build-*` / `offline-bundle` and `compose up --build` resolve
+# to one mirror. .env is compose syntax, not make syntax, so read single keys
+# with sed instead of `include`. Command line / environment wins over .env.
+ENV_FILE ?= .env
+env_lookup = $(shell sed -n 's/^$(1)=//p' $(ENV_FILE) 2>/dev/null | tail -n 1)
+PIP_INDEX_URL ?= $(or $(call env_lookup,PIP_INDEX_URL),https://pypi.org/simple)
+CONTROL_BASE_IMAGE ?= $(or $(call env_lookup,CONTROL_BASE_IMAGE),python:3.12-slim)
+MINERU_CPU_BASE_IMAGE ?= $(or $(call env_lookup,MINERU_CPU_BASE_IMAGE),python:3.12-slim)
+MINERU_GPU_BASE_IMAGE ?= $(or $(call env_lookup,MINERU_GPU_BASE_IMAGE),vllm/vllm-openai:v0.21.0)
+MINERU_DOWNLOAD_SOURCE ?= $(or $(call env_lookup,MINERU_DOWNLOAD_SOURCE),modelscope)
 
 ##@ Setup
 install: ## Create .venv and install control-plane dev dependencies
@@ -60,20 +80,29 @@ ci: lint test lint-mcp test-mcp ## Full local CI gate: lint and test everything
 
 ##@ Docker images
 docker-build-control: ## Build the gateway/reconciler image
-	docker build -f control/Dockerfile -t $(CONTROL_IMAGE) .
+	docker build $(DOCKER_BUILD_FLAGS) -f control/Dockerfile \
+		--build-arg CONTROL_BASE_IMAGE=$(CONTROL_BASE_IMAGE) \
+		--build-arg PIP_INDEX_URL=$(PIP_INDEX_URL) \
+		-t $(CONTROL_IMAGE) .
 
 docker-build-mcp: ## Build the MCP server image
-	docker build -t $(MCP_IMAGE) mcp
+	docker build $(DOCKER_BUILD_FLAGS) -t $(MCP_IMAGE) mcp
 
 docker-build-mineru-cpu: ## Build the MinerU CPU image
-	docker build -f docker/mineru-cpu.Dockerfile \
+	docker build $(DOCKER_BUILD_FLAGS) -f docker/mineru-cpu.Dockerfile \
 		--build-arg MINERU_VERSION=$(MINERU_VERSION) \
+		--build-arg MINERU_DOWNLOAD_SOURCE=$(MINERU_DOWNLOAD_SOURCE) \
+		--build-arg CPU_BASE_IMAGE=$(MINERU_CPU_BASE_IMAGE) \
+		--build-arg PIP_INDEX_URL=$(PIP_INDEX_URL) \
 		-t thinkparse-mineru:$(MINERU_VERSION)-cpu docker
 
 docker-build-mineru-gpu: ## Build the MinerU GPU image (MINERU_GPU_TIER=standard|basic)
-	docker build -f docker/mineru.Dockerfile \
+	docker build $(DOCKER_BUILD_FLAGS) -f docker/mineru.Dockerfile \
 		--build-arg MINERU_VERSION=$(MINERU_VERSION) \
 		--build-arg MINERU_GPU_TIER=$(MINERU_GPU_TIER) \
+		--build-arg MINERU_DOWNLOAD_SOURCE=$(MINERU_DOWNLOAD_SOURCE) \
+		--build-arg VLLM_BASE_IMAGE=$(MINERU_GPU_BASE_IMAGE) \
+		--build-arg PIP_INDEX_URL=$(PIP_INDEX_URL) \
 		-t thinkparse-mineru:$(MINERU_VERSION)-gpu-$(MINERU_GPU_TIER) docker
 
 ##@ Local stack (docker compose)
@@ -84,6 +113,9 @@ env: ## Create .env from .env.example if missing
 compose-up: env ## Build and start the stack (make compose-up ENGINE=cpu)
 	$(COMPOSE) up -d --build
 
+compose-up-offline: env ## Start from preloaded images, no build or pull (offline bundle)
+	$(COMPOSE) up -d --no-build --pull never
+
 compose-down: ## Stop the stack (volumes are kept)
 	$(COMPOSE) down
 
@@ -92,6 +124,19 @@ compose-logs: ## Follow stack logs
 
 compose-ps: ## Show stack status
 	$(COMPOSE) ps
+
+##@ Offline delivery
+# Version label for offline bundles: git describe, or "dev" outside git.
+OFFLINE_VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
+
+offline-bundle: ## Build images for ENGINE and pack dist/thinkparse-offline-<ver>-<engine>.tar.gz
+	ENGINE=$(ENGINE) MINERU_VERSION=$(MINERU_VERSION) MINERU_GPU_TIER=$(MINERU_GPU_TIER) \
+	CONTROL_IMAGE=$(CONTROL_IMAGE) MCP_IMAGE=$(MCP_IMAGE) POSTGRES_IMAGE=$(POSTGRES_IMAGE) \
+	DOCKER_PLATFORM=$(DOCKER_PLATFORM) \
+	sh docker/offline/bundle.sh --version $(OFFLINE_VERSION) $(OFFLINE_FLAGS)
+
+offline-clean: ## Remove dist/
+	rm -rf dist
 
 ##@ Maintenance
 clean: ## Remove caches (keeps .venv directories)

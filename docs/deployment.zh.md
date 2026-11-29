@@ -6,13 +6,13 @@ ThinkParse 支持 CPU 试用、单机多 GPU，以及 API 与引擎分机的分�
 
 ## 进程与端口
 
-| 进程 | 启动方式 | 地址 | 作用 |
-|---|---|---|---|
-| ThinkParse 网关 | `docker/docker-compose.yml` | `0.0.0.0:8000` | 客户端入口 |
-| ThinkParse 协调器 | 同一 compose | 不对外 | 投递、轮询引擎、投影 |
-| PostgreSQL | 同一 compose | 仅 compose 网络 | 任务状态 |
-| 对象目录 | 同一 compose 的卷 `thinkparse_objects` | 不映射宿主机 | 原文与结果。多机改为外部 S3，compose 不另起对象服务 |
-| MinerU | `cpu`，或 `gpu` / `gpu,gpu1` | 一张卡：`mineru-router:8002`。两张卡：`mineru-gpu0:8002` 与 `mineru-gpu1:8002` | 每个容器只看见一张卡。`external` 模式不启动 |
+| 进程              | 启动方式                               | 地址                                                                           | 作用                                                |
+| ----------------- | -------------------------------------- | ------------------------------------------------------------------------------ | --------------------------------------------------- |
+| ThinkParse 网关   | `docker/docker-compose.yml`            | `0.0.0.0:8000`                                                                 | 客户端入口                                          |
+| ThinkParse 协调器 | 同一 compose                           | 不对外                                                                         | 投递、轮询引擎、投影                                |
+| PostgreSQL        | 同一 compose                           | 仅 compose 网络                                                                | 任务状态                                            |
+| 对象目录          | 同一 compose 的卷 `thinkparse_objects` | 不映射宿主机                                                                   | 原文与结果。多机改为外部 S3，compose 不另起对象服务 |
+| MinerU            | `cpu`，或 `gpu` / `gpu,gpu1`           | 一张卡：`mineru-router:8002`。两张卡：`mineru-gpu0:8002` 与 `mineru-gpu1:8002` | 每个容器只看见一张卡。`external` 模式不启动         |
 
 客户端只访问 **8000**。MinerU `8002` 不映射到宿主机。
 
@@ -20,11 +20,11 @@ ThinkParse 支持 CPU 试用、单机多 GPU，以及 API 与引擎分机的分�
 
 在仓库根目录：`cp .env.example .env`，然后只选一种：
 
-| 模式 | `.env` | 宿主机要求 | 档位 |
-|---|---|---|---|
-| `gpu` | 一张卡：`COMPOSE_PROFILES=gpu`。两张卡：`COMPOSE_PROFILES=gpu,gpu1`，并设置下面的 `MINERU_BASE_URLS` 与 `THINKPARSE_SLOTS` | Docker、CUDA 可用的 NVIDIA 驱动、NVIDIA Container Toolkit | `MINERU_GPU_TIER=standard`：四档；`=basic`：`flash`、`basic`（不下载 VLM，适合小显存） |
-| `cpu` | `COMPOSE_PROFILES=cpu` | Docker | `flash`、`basic` |
-| `external` | 清空 `COMPOSE_PROFILES`，设置 `MINERU_BASE_URL(S)` | Docker | 该 MinerU 报告的档位 |
+| 模式       | `.env`                                                                                                                     | 宿主机要求                                                | 档位                                                                                   |
+| ---------- | -------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------- | -------------------------------------------------------------------------------------- |
+| `gpu`      | 一张卡：`COMPOSE_PROFILES=gpu`。两张卡：`COMPOSE_PROFILES=gpu,gpu1`，并设置下面的 `MINERU_BASE_URLS` 与 `THINKPARSE_SLOTS` | Docker、CUDA 可用的 NVIDIA 驱动、NVIDIA Container Toolkit | `MINERU_GPU_TIER=standard`：四档；`=basic`：`flash`、`basic`（不下载 VLM，适合小显存） |
+| `cpu`      | `COMPOSE_PROFILES=cpu`                                                                                                     | Docker                                                    | `flash`、`basic`                                                                       |
+| `external` | 清空 `COMPOSE_PROFILES`，设置 `MINERU_BASE_URL(S)`                                                                         | Docker                                                    | 该 MinerU 报告的档位                                                                   |
 
 `external` 下不要保留 `http://mineru-router:8002`（该名只在 cpu/gpu profile 存在）。同机 MinerU 可用 `http://host.docker.internal:<端口>`。多台用 `MINERU_BASE_URLS`，逗号分隔。
 
@@ -34,7 +34,7 @@ ThinkParse 支持 CPU 试用、单机多 GPU，以及 API 与引擎分机的分�
 
 单机不设 `THINKPARSE_S3_ENDPOINT`。网关和协调器共用卷 `thinkparse_objects`。多机时网关与协调器必须设同一个外部 S3 的 endpoint、密钥和桶名；本地卷在设了 endpoint 之后不再被使用。
 
-构建源默认 Docker Hub / PyPI。国内可按 `.env.example` 设置 `MINERU_*_BASE_IMAGE`、`CONTROL_BASE_IMAGE`、`PIP_INDEX_URL`。模型默认 `modelscope`，海外可设 `MINERU_DOWNLOAD_SOURCE=huggingface`。
+构建源默认 Docker Hub / PyPI。国内可按 `.env.example` 设置 `MINERU_*_BASE_IMAGE`、`CONTROL_BASE_IMAGE`、`PIP_INDEX_URL`。模型默认 `modelscope`，海外可设 `MINERU_DOWNLOAD_SOURCE=huggingface`。`compose up --build` 和 `make docker-build-*` / `make offline-bundle` 读的是同一份 `.env`，也可在命令行临时覆盖（`make offline-bundle PIP_INDEX_URL=...`）。
 
 ```bash
 docker compose --env-file .env -f docker/docker-compose.yml config --services
@@ -80,6 +80,68 @@ curl -sS http://127.0.0.1:8000/api/v2/tiers
 同一台机器上的两张卡用两个 MinerU 地址。多台机器同样用 `MINERU_BASE_URLS`，每台机器上的每张卡各一个地址。
 
 `/api/v1` 默认档始终是 `basic`。GPU 能跑 `standard` 不等于应改兼容客户端的默认档。
+
+### 离线交付
+
+目标机不能访问 Docker Hub、PyPI 或模型源时，在能联网的机器上打离线包，再拷到目标机装载。包里的镜像随 `ENGINE` 变化，和上表三种模式一一对应：
+
+```bash
+make offline-bundle                                  # gpu，MINERU_GPU_TIER 默认 standard
+make offline-bundle MINERU_GPU_TIER=basic              # gpu，小显存
+make offline-bundle ENGINE=cpu                         # cpu
+make offline-bundle ENGINE=                            # external，不带 MinerU 镜像
+make offline-bundle OFFLINE_FLAGS=--dry-run            # 只看镜像清单
+make offline-bundle OFFLINE_FLAGS=--skip-build        # 只打包本机已有镜像
+```
+
+每个包都含 `thinkparse-control`、`thinkparse-mcp`、`postgres:16`，以及当前 `ENGINE` 对应的 MinerU 镜像。产物在 `dist/thinkparse-offline-<git describe>-<engine>.tar.gz`；`gpu` 的 `standard` 档含 VLM 权重，包会很大。`make offline-clean` 清理。
+
+**打包机和目标机架构不同时**（例如在 Apple Silicon Mac 上打包、交付到 x86_64 Linux）必须指定目标平台，否则打出来的是打包机架构的镜像，目标机 `docker load` 后跑不起来：
+
+```bash
+make offline-bundle DOCKER_PLATFORM=linux/amd64
+```
+
+`DOCKER_PLATFORM` 会传给每个 `docker build` 和 `postgres` 的 `docker pull`，构建阶段走 x86 模拟（Docker Desktop / OrbStack 需开启 Rosetta），`mineru` 镜像体积大、耗时会明显长于原生构建。`bundle.sh` 会逐个核对镜像的 `Architecture`，同一 tag 下已有本机架构的旧镜像时直接报错，不会被误打进包；`MANIFEST.txt` 里的 `platform=` 记录了目标平台。打包完成后用 `docker image inspect <镜像> --format '{{.Architecture}}'` 复核为 `amd64` 再交付。`gpu` 档的 `vllm` 基础镜像只有 amd64 版本，在 Mac 上只能以这种方式构建；模拟环境下载模型权重若中断，重跑即可，已缓存的层不会重建。
+
+目标机需要 Docker 与 Compose v2；`gpu` 模式另需自装 NVIDIA 驱动和 Container Toolkit，包里不带。
+
+```bash
+tar xzf thinkparse-offline-<ver>-<engine>.tar.gz && cd thinkparse-offline-<ver>-<engine>
+./load.sh                        # 校验 sha256，docker load，核对 digest
+cp .env.example .env            # COMPOSE_PROFILES / MINERU_GPU_TIER 已按包填好，改 POSTGRES_PASSWORD
+make compose-up-offline ENGINE=<COMPOSE_PROFILES 的值>
+```
+
+`compose-up-offline` 等价于 `up -d --no-build --pull never`，只用已装载的镜像，不会尝试构建或拉取。Makefile 的 `ENGINE` 会覆盖 `.env` 里的 `COMPOSE_PROFILES`，两处必须一致；两张卡写 `ENGINE=gpu,gpu1` 并按上文设置 `MINERU_BASE_URLS`。后续 `compose-ps` / `compose-logs` / `compose-down` 在包目录里照常可用，验收走下面第 2、3 节。
+
+升级：`compose-down` 后用新包重复上面步骤。新镜像按 tag 覆盖旧镜像，`postgres` 数据卷保留。
+
+**在 GitHub Actions 上打包**：`gpu` 包的 `vllm` 基础镜像压缩后近 9GB，公网带宽差的开发机上拉取动辄数小时，中途断开还得从头拉。`.github/workflows/offline-bundle.yml` 把这一步放到 GitHub 托管的 runner（原生 amd64、机房带宽）上做。推 `v*` tag 即触发，四种类型各用一个 runner 并行构建，产物以不超过 1.9GB 的分片挂到该 tag 的 draft Release，确认无误后再 Publish：
+
+| 类型 | `ENGINE` | `MINERU_GPU_TIER` | 包内的 MinerU 镜像 | 目标机 |
+|---|---|---|---|---|
+| `gpu-standard` | `gpu` | `standard` | `thinkparse-mineru:<ver>-gpu-standard`，含 VLM 权重 | NVIDIA GPU，全档位 |
+| `gpu-basic` | `gpu` | `basic` | `thinkparse-mineru:<ver>-gpu-basic`，不含 VLM 权重 | 小显存 GPU，只跑 `flash` / `basic` |
+| `cpu` | `cpu` | – | `thinkparse-mineru:<ver>-cpu` | 无 GPU |
+| `external` | 空 | – | 不带 | 已有 MinerU 4.0，用 `MINERU_BASE_URL(S)` 接入 |
+
+四种包目录结构相同，差别只在 `MANIFEST.txt` 的 `compose_profiles` / `mineru_gpu_tier` 和预填的 `.env.example`，装载后按上表选 `ENGINE` 启动即可。只想补一种类型时，在 Actions 页面手动 Run workflow 选 `type`，产物挂到草稿 Release `offline-ci`（每次运行清空重建）。
+
+公开仓库的标准 runner 不限时；不要把 `runs-on` 换成 larger runner，那要计费。每个 job 要求 runner 的第二块盘 `/mnt` 至少 40GB 可用，不满足时 job 会直接报错退出，重跑即可。草稿 Release 只有仓库写权限的人能下载，交付前先 Publish。
+
+以 `gpu-standard` 为例（Release 页有每个分片的直链，网络差时可用 `aria2c -x16 -s16 -c` 逐片断点续传）：
+
+```bash
+V=<tag>; L=gpu-standard; N=thinkparse-offline-$V-$L.tar.gz
+gh release download "$V" -p "$N.part-*" -p "$N.sha256" -p "$N.SHA256SUMS"
+cat $N.part-* > $N
+sha256sum -c $N.SHA256SUMS              # 分片
+sha256sum -c $N.sha256                  # 整包
+tar xzf $N && cd thinkparse-offline-$V-$L
+```
+
+之后按上面「目标机」的步骤 `./load.sh`、`make compose-up-offline ENGINE=gpu`。
 
 ## 2. 健康检查
 
@@ -194,17 +256,18 @@ python3 -c 'import json; from pathlib import Path; body=json.loads(Path("/tmp/th
 
 ## 6. 排障
 
-| 现象 | 含义 |
-|---|---|
-| `ready` 503，`mineru` false | MinerU 未健康、未启用 profile，或 `external` URL 错误。看 `logs mineru-gpu` / `mineru-cpu` |
-| `tiers.discovered` false | 读不到任何上游 `/v1/tiers` |
-| 提交 400，`not available in this deployment` | 当前部署无该档 |
-| `failed`，错误来自上游拒绝 | MinerU 4xx；不重试 |
-| `pending` / `processing`，`upstream unavailable` | MinerU 断流或未响应。任务会退避重试，恢复后自动继续，不需要重启 ThinkParse |
-| 一直 `processing` 且心跳年龄持续变大 | 协调器没在跑：`logs -f reconciler` |
-| `completed` 但缺 `content_list` | 投影异常；应标失败。若仍 completed，保留响应 JSON |
-| 提到 advanced / flash 的 400 | `/api/v1` 拒 `advanced`；`flash` 需 `LEGACY_ALLOW_FLASH=true` |
-| `.xml` / `.tex` / `.eml` 400 | 未配置 `DOCLING_BASE_URL` |
+| 现象                                             | 含义                                                                                                                                                   |
+| ------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `ready` 503，`mineru` false                      | MinerU 未健康、未启用 profile，或 `external` URL 错误。看 `logs mineru-gpu` / `mineru-cpu`                                                             |
+| `tiers.discovered` false                         | 读不到任何上游 `/v1/tiers`                                                                                                                             |
+| 提交 400，`not available in this deployment`     | 当前部署无该档                                                                                                                                         |
+| `failed`，错误来自上游拒绝                       | MinerU 4xx；不重试                                                                                                                                     |
+| `pending` / `processing`，`upstream unavailable` | MinerU 断流或未响应。任务会退避重试，恢复后自动继续，不需要重启 ThinkParse                                                                             |
+| 一直 `processing` 且心跳年龄持续变大             | 协调器没在跑：`logs -f reconciler`                                                                                                                     |
+| `completed` 但缺 `content_list`                  | 投影异常；应标失败。若仍 completed，保留响应 JSON                                                                                                      |
+| 提到 advanced / flash 的 400                     | `/api/v1` 拒 `advanced`；`flash` 需 `LEGACY_ALLOW_FLASH=true`                                                                                          |
+| `.xml` / `.tex` / `.eml` 400                     | 未配置 `DOCLING_BASE_URL`                                                                                                                              |
+| 离线包启动报 `no such image` / 尝试 pull         | `load.sh` 没跑完，或 `.env` 的 `COMPOSE_PROFILES` / `MINERU_GPU_TIER` 改成了包里没有的档位。看 `MANIFEST.txt` 的 `compose_profiles`、`mineru_gpu_tier` |
 
 ```bash
 docker compose --env-file .env -f docker/docker-compose.yml logs -f gateway reconciler mineru-gpu
