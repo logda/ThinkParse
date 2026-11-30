@@ -130,18 +130,29 @@ make compose-up-offline ENGINE=<COMPOSE_PROFILES 的值>
 
 公开仓库的标准 runner 不限时；不要把 `runs-on` 换成 larger runner，那要计费。runner 是单块约 145GB 的盘，`gpu` 包峰值约占 60–80GB（镜像存储 + `images.tar`，构建缓存和已导出的镜像会及时清掉），每个 job 开始前要求根盘至少 80GB 可用，不满足时直接报错退出，重跑即可。草稿 Release 只有仓库写权限的人能下载，交付前先 Publish。
 
-以 `gpu-standard` 为例（Release 页有每个分片的直链，网络差时可用 `aria2c -x16 -s16 -c` 逐片断点续传）：
+用 `docker/offline/fetch.sh` 拉包。它可续传、断流自动重试、按 sha256 校验后才算完成；不要用 `gh release download`——它不能续传也不重试，`--skip-existing` 还会把上次留下的截断文件判定为已下完。
+
+```bash
+sh docker/offline/fetch.sh <tag> gpu-standard     # 只下一类；类型: gpu-standard gpu-basic cpu external
+sh docker/offline/fetch.sh <tag> --dest ~/Downloads/tp
+sh docker/offline/fetch.sh <tag> --dry-run        # 只列出资产名与体积，不传输
+```
+
+仓库按 `origin` 远端推断（`--repo owner/name` 覆盖），需要已登录的 `gh`，因为草稿 Release 匿名取不到。产物除分片外还有 `.SHA256SUMS`（分片）、`.sha256`（整包）、`.MANIFEST.txt`、`.build.log`。
+
+搬到内网目标机后（linux/amd64，≥25GB 空闲）：
 
 ```bash
 V=<tag>; L=gpu-standard; N=thinkparse-offline-$V-$L.tar.gz
-gh release download "$V" -p "$N.part-*" -p "$N.sha256" -p "$N.SHA256SUMS"
-cat $N.part-* > $N
-sha256sum -c $N.SHA256SUMS              # 分片
-sha256sum -c $N.sha256                  # 整包
+cat $N.part-* > $N                   # 只有一个分片时可直接改名，不必 cat
+sha256sum -c $N.sha256               # 过传输有没有坏字节
 tar xzf $N && cd thinkparse-offline-$V-$L
+sh load.sh                           # 校验 images.tar，然后 docker load
+cp .env.example .env                 # 至少填 POSTGRES_PASSWORD
+make compose-up-offline ENGINE=gpu   # ENGINE 取 MANIFEST.txt 里的 compose_profiles
 ```
 
-之后按上面「目标机」的步骤 `./load.sh`、`make compose-up-offline ENGINE=gpu`。
+U 盘是 FAT32 时搬分片（单文件 4GB 上限），到目标机再合并。
 
 ## 2. 健康检查
 
