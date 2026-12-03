@@ -118,9 +118,11 @@ main:
           script: *mineru-cpu-build-push
 
     # The MinerU image only depends on its Dockerfile and the gc hook; a
-    # control-plane change must not rebuild two 10GB images. A new branch
+    # control-plane change must not rebuild the 10GB image. A new branch
     # has no diff to compare, so the first sync builds them regardless.
-    - name: mineru gpu images
+    # Only the standard tier is built on CNB; it serves every tier. basic can
+    # still be built locally with `make docker-build-mineru-gpu MINERU_GPU_TIER=basic`.
+    - name: mineru gpu image
       ifModify:
         - docker/mineru.Dockerfile
         - docker/mineru_file_gc.py
@@ -132,16 +134,10 @@ main:
       env:
         <<: *cnb-images
         IMAGE: ${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}/thinkparse-mineru
+        MINERU_GPU_TIER: standard
       stages:
-        - name: build and push (gpu-standard)
+        - name: build and push
           timeout: 4h
-          env:
-            MINERU_GPU_TIER: standard
-          script: *mineru-gpu-build-push
-        - name: build and push (gpu-basic)
-          timeout: 4h
-          env:
-            MINERU_GPU_TIER: basic
           script: *mineru-gpu-build-push
 
 "v*":
@@ -180,19 +176,13 @@ main:
         <<: *cnb-images
         IMAGE: ${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}/thinkparse-mineru
         RELEASE_TAG: ${CNB_BRANCH}
+        MINERU_GPU_TIER: standard
       stages:
         - name: build and push (cpu)
           timeout: 2h
           env:
             IMAGE_TAGS: ${MINERU_VERSION}-cpu ${CNB_BRANCH}-cpu
           script: *mineru-cpu-build-push
-        - name: build and push (gpu-standard)
+        - name: build and push (gpu)
           timeout: 4h
-          env:
-            MINERU_GPU_TIER: standard
-          script: *mineru-gpu-build-push
-        - name: build and push (gpu-basic)
-          timeout: 4h
-          env:
-            MINERU_GPU_TIER: basic
           script: *mineru-gpu-build-push
