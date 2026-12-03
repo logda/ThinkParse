@@ -29,6 +29,11 @@
   MINERU_VERSION: "4.0.10"
   VLLM_BASE_IMAGE: docker.m.daocloud.io/vllm/vllm-openai:v0.21.0
 
+# The default build env has no make; python:3.12 (buildpack-deps) ships make,
+# git and curl, pulled through the daocloud mirror.
+.cnb-build-image: &cnb-build-image
+  image: docker.m.daocloud.io/library/python:3.12
+
 .cnb-small-runner: &cnb-small-runner
   tags: cnb:arch:amd64
   cpus: 8
@@ -76,6 +81,7 @@ main:
     - name: control image
       services: [docker]
       runner: *cnb-small-runner
+      docker: *cnb-build-image
       env:
         <<: *cnb-images
         IMAGE: ${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}/thinkparse-control
@@ -88,6 +94,7 @@ main:
     - name: mcp image
       services: [docker]
       runner: *cnb-small-runner
+      docker: *cnb-build-image
       env:
         <<: *cnb-images
         IMAGE: ${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}/thinkparse-mcp
@@ -100,6 +107,7 @@ main:
     - name: mineru cpu image
       services: [docker]
       runner: *cnb-small-runner
+      docker: *cnb-build-image
       env:
         <<: *cnb-images
         IMAGE: ${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}/thinkparse-mineru
@@ -120,6 +128,7 @@ main:
         - .cnb.yml
       services: [docker]
       runner: *cnb-gpu-runner
+      docker: *cnb-build-image
       env:
         <<: *cnb-images
         IMAGE: ${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}/thinkparse-mineru
@@ -140,6 +149,7 @@ main:
     - name: control image (tag)
       services: [docker]
       runner: *cnb-small-runner
+      docker: *cnb-build-image
       env:
         <<: *cnb-images
         IMAGE: ${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}/thinkparse-control
@@ -152,6 +162,7 @@ main:
     - name: mcp image (tag)
       services: [docker]
       runner: *cnb-small-runner
+      docker: *cnb-build-image
       env:
         <<: *cnb-images
         IMAGE: ${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}/thinkparse-mcp
@@ -164,6 +175,7 @@ main:
     - name: mineru images (tag)
       services: [docker]
       runner: *cnb-gpu-runner
+      docker: *cnb-build-image
       env:
         <<: *cnb-images
         IMAGE: ${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}/thinkparse-mineru
