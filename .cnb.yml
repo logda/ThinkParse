@@ -1,0 +1,186 @@
+# CNB cloud-native build: build the ThinkParse images and push them to the CNB
+# Docker registry (docker.cnb.cool), which pulls at mainland-China speed.
+# Code arrives one-way from GitHub through .github/workflows/sync-cnb.yml;
+# every push to main and every v* tag triggers this file.
+# Docs: https://docs.cnb.cool/zh/build/configuration.html
+#
+# Images (non-same-name artifacts, one level below the repo slug), all linux/amd64:
+#   docker.cnb.cool/logyida/thinkparse/thinkparse-control
+#   docker.cnb.cool/logyida/thinkparse/thinkparse-mcp
+#   docker.cnb.cool/logyida/thinkparse/thinkparse-mineru
+#
+# Tags (docker/docker-compose.yml reads them through IMAGE_PREFIX / IMAGE_TAG):
+#   push main  -> control, mcp: latest, sha-<commit>
+#                 mineru: <MINERU_VERSION>-<variant>, sha-<commit>-<variant>
+#   push v*    -> the same plus the tag name (control, mcp: <tag>; mineru: <tag>-<variant>)
+#
+# services: docker is a nested dind: no `buildx create` (the sysfs mount is
+# denied) and no --cache-to; the built-in BuildKit is used as is.
+# A commit whose subject contains [ci skip] builds nothing.
+
+# Common sources for every pipeline. CNB_DOCKER_REGISTRY is injected by CNB; the slug
+# is logyida/thinkparse. An env value may only reference variables from the level
+# above, so IMAGE spells the registry out instead of reusing a sibling.
+# RELEASE_TAG is only set by the v* pipelines.
+.cnb-images: &cnb-images
+  DAOCLOUD: docker.m.daocloud.io
+  PIP_INDEX_URL: https://mirrors.aliyun.com/pypi/simple
+  MINERU_DOWNLOAD_SOURCE: modelscope
+  MINERU_VERSION: "4.0.10"
+  VLLM_BASE_IMAGE: docker.m.daocloud.io/vllm/vllm-openai:v0.21.0
+
+.cnb-small-runner: &cnb-small-runner
+  tags: cnb:arch:amd64
+  cpus: 8
+
+.cnb-gpu-runner: &cnb-gpu-runner
+  tags: cnb:arch:amd64
+  cpus: 16 # the vllm base image alone is ~9GB
+
+# Build one control-plane image with make, then tag and push it (.cnb/push-images.sh
+# reads LOCAL_IMAGE / IMAGE / IMAGE_TAGS from the environment).
+.control-build-push: &control-build-push |
+  make docker-build-control \
+    CONTROL_BASE_IMAGE=${DAOCLOUD}/library/python:3.12-slim \
+    PIP_INDEX_URL=${PIP_INDEX_URL}
+  LOCAL_IMAGE=thinkparse-control:2.0 sh .cnb/push-images.sh
+
+.mcp-build-push: &mcp-build-push |
+  make docker-build-mcp \
+    MCP_BUILD_BASE_IMAGE=${DAOCLOUD}/library/python:3.12-slim \
+    MCP_RUNTIME_BASE_IMAGE=${DAOCLOUD}/library/python:3.12-slim \
+    MCP_PIP_INDEX_URL=${PIP_INDEX_URL}
+  LOCAL_IMAGE=thinkparse-mcp:0.1.0 sh .cnb/push-images.sh
+
+.mineru-cpu-build-push: &mineru-cpu-build-push |
+  make docker-build-mineru-cpu \
+    MINERU_CPU_BASE_IMAGE=${DAOCLOUD}/library/python:3.12-slim \
+    MINERU_DOWNLOAD_SOURCE=${MINERU_DOWNLOAD_SOURCE} \
+    PIP_INDEX_URL=${PIP_INDEX_URL}
+  LOCAL_IMAGE=thinkparse-mineru:${MINERU_VERSION}-cpu sh .cnb/push-images.sh
+
+# MINERU_GPU_TIER comes from the stage env. Tags: <MINERU_VERSION>-gpu-<tier>
+# (what compose pulls), sha-<commit>-gpu-<tier>, and <tag>-gpu-<tier> on a release.
+.mineru-gpu-build-push: &mineru-gpu-build-push |
+  make docker-build-mineru-gpu \
+    MINERU_GPU_TIER=${MINERU_GPU_TIER} \
+    MINERU_GPU_BASE_IMAGE=${VLLM_BASE_IMAGE} \
+    MINERU_DOWNLOAD_SOURCE=${MINERU_DOWNLOAD_SOURCE} \
+    PIP_INDEX_URL=${PIP_INDEX_URL}
+  LOCAL_IMAGE=thinkparse-mineru:${MINERU_VERSION}-gpu-${MINERU_GPU_TIER} \
+    IMAGE_TAGS="${MINERU_VERSION}-gpu-${MINERU_GPU_TIER} ${RELEASE_TAG:+${RELEASE_TAG}-gpu-${MINERU_GPU_TIER}} sha-${CNB_COMMIT_SHORT}-gpu-${MINERU_GPU_TIER}" \
+    sh .cnb/push-images.sh
+
+main:
+  push:
+    - name: control image
+      services: [docker]
+      runner: *cnb-small-runner
+      env:
+        <<: *cnb-images
+        IMAGE: ${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}/thinkparse-control
+        IMAGE_TAGS: latest sha-${CNB_COMMIT_SHORT}
+      stages:
+        - name: build and push
+          timeout: 1h
+          script: *control-build-push
+
+    - name: mcp image
+      services: [docker]
+      runner: *cnb-small-runner
+      env:
+        <<: *cnb-images
+        IMAGE: ${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}/thinkparse-mcp
+        IMAGE_TAGS: latest sha-${CNB_COMMIT_SHORT}
+      stages:
+        - name: build and push
+          timeout: 1h
+          script: *mcp-build-push
+
+    - name: mineru cpu image
+      services: [docker]
+      runner: *cnb-small-runner
+      env:
+        <<: *cnb-images
+        IMAGE: ${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}/thinkparse-mineru
+        IMAGE_TAGS: ${MINERU_VERSION}-cpu sha-${CNB_COMMIT_SHORT}-cpu
+      stages:
+        - name: build and push
+          timeout: 2h
+          script: *mineru-cpu-build-push
+
+    # The MinerU image only depends on its Dockerfile and the gc hook; a
+    # control-plane change must not rebuild two 10GB images. A new branch
+    # has no diff to compare, so the first sync builds them regardless.
+    - name: mineru gpu images
+      ifModify:
+        - docker/mineru.Dockerfile
+        - docker/mineru_file_gc.py
+        - Makefile
+        - .cnb.yml
+      services: [docker]
+      runner: *cnb-gpu-runner
+      env:
+        <<: *cnb-images
+        IMAGE: ${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}/thinkparse-mineru
+      stages:
+        - name: build and push (gpu-standard)
+          timeout: 4h
+          env:
+            MINERU_GPU_TIER: standard
+          script: *mineru-gpu-build-push
+        - name: build and push (gpu-basic)
+          timeout: 4h
+          env:
+            MINERU_GPU_TIER: basic
+          script: *mineru-gpu-build-push
+
+"v*":
+  tag_push:
+    - name: control image (tag)
+      services: [docker]
+      runner: *cnb-small-runner
+      env:
+        <<: *cnb-images
+        IMAGE: ${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}/thinkparse-control
+        IMAGE_TAGS: ${CNB_BRANCH}
+      stages:
+        - name: build and push
+          timeout: 1h
+          script: *control-build-push
+
+    - name: mcp image (tag)
+      services: [docker]
+      runner: *cnb-small-runner
+      env:
+        <<: *cnb-images
+        IMAGE: ${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}/thinkparse-mcp
+        IMAGE_TAGS: ${CNB_BRANCH}
+      stages:
+        - name: build and push
+          timeout: 1h
+          script: *mcp-build-push
+
+    - name: mineru images (tag)
+      services: [docker]
+      runner: *cnb-gpu-runner
+      env:
+        <<: *cnb-images
+        IMAGE: ${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}/thinkparse-mineru
+        RELEASE_TAG: ${CNB_BRANCH}
+      stages:
+        - name: build and push (cpu)
+          timeout: 2h
+          env:
+            IMAGE_TAGS: ${MINERU_VERSION}-cpu ${CNB_BRANCH}-cpu
+          script: *mineru-cpu-build-push
+        - name: build and push (gpu-standard)
+          timeout: 4h
+          env:
+            MINERU_GPU_TIER: standard
+          script: *mineru-gpu-build-push
+        - name: build and push (gpu-basic)
+          timeout: 4h
+          env:
+            MINERU_GPU_TIER: basic
+          script: *mineru-gpu-build-push

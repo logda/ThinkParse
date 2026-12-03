@@ -1,0 +1,31 @@
+# GitHub -> CNB one-way code sync (CNB git-sync plugin, push mode).
+# CNB builds the images from .cnb.yml on push / tag_push and pushes them to
+# docker.cnb.cool, which is reachable at mainland-China speed; GHCR is not.
+# Plugin: https://cnb.cool/cnb/plugins/tencentcom/git-sync
+# Requires the GitHub secret CNB_TOKEN (a CNB access token with repo-code:rw).
+# CNB stays a read-only mirror: all development happens here, nothing is
+# pushed back, so the two never diverge.
+name: Sync to CNB
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # full history; a shallow clone cannot be pushed
+
+      - name: Sync to CNB
+        uses: docker://tencentcom/git-sync
+        env:
+          PLUGIN_TARGET_URL: "https://cnb.cool/logyida/ThinkParse.git"
+          PLUGIN_AUTH_TYPE: "https"
+          PLUGIN_USERNAME: "cnb" # fixed username for CNB access-token auth
+          PLUGIN_PASSWORD: ${{ secrets.CNB_TOKEN }}
+          PLUGIN_PUSH_TAGS: "true" # tags travel with main; v* tags trigger the release build on CNB
+          PLUGIN_BRANCH: "main"

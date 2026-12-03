@@ -6,7 +6,7 @@ SHELL := /bin/sh
 .DEFAULT_GOAL := help
 .PHONY: help install install-mcp lint lint-mcp lint-fix test test-mcp \
         test-mcp-integration ci docker-build-control docker-build-mcp \
-        docker-build-mineru-cpu docker-build-mineru-gpu env compose-up \
+        docker-build-mineru-cpu docker-build-mineru-gpu env compose-up compose-up-pull \
         compose-up-offline compose-down compose-logs compose-ps clean \
         offline-bundle offline-clean
 
@@ -45,6 +45,11 @@ CONTROL_BASE_IMAGE ?= $(or $(call env_lookup,CONTROL_BASE_IMAGE),python:3.12-sli
 MINERU_CPU_BASE_IMAGE ?= $(or $(call env_lookup,MINERU_CPU_BASE_IMAGE),python:3.12-slim)
 MINERU_GPU_BASE_IMAGE ?= $(or $(call env_lookup,MINERU_GPU_BASE_IMAGE),vllm/vllm-openai:v0.21.0)
 MINERU_DOWNLOAD_SOURCE ?= $(or $(call env_lookup,MINERU_DOWNLOAD_SOURCE),modelscope)
+# MCP image sources (mcp/Dockerfile ARGs). PIP_INDEX_URL only installs uv itself;
+# the uv.lock pins the wheels to its own mirror.
+MCP_BUILD_BASE_IMAGE ?= $(or $(call env_lookup,MCP_BUILD_BASE_IMAGE),python:3.12-slim)
+MCP_RUNTIME_BASE_IMAGE ?= $(or $(call env_lookup,MCP_RUNTIME_BASE_IMAGE),python:3.12-slim)
+MCP_PIP_INDEX_URL ?= $(or $(call env_lookup,MCP_PIP_INDEX_URL),https://pypi.org/simple)
 
 ##@ Setup
 install: ## Create .venv and install control-plane dev dependencies
@@ -86,7 +91,11 @@ docker-build-control: ## Build the gateway/reconciler image
 		-t $(CONTROL_IMAGE) .
 
 docker-build-mcp: ## Build the MCP server image
-	docker build $(DOCKER_BUILD_FLAGS) -t $(MCP_IMAGE) mcp
+	docker build $(DOCKER_BUILD_FLAGS) \
+		--build-arg BUILD_BASE=$(MCP_BUILD_BASE_IMAGE) \
+		--build-arg RUNTIME_BASE=$(MCP_RUNTIME_BASE_IMAGE) \
+		--build-arg PIP_INDEX_URL=$(MCP_PIP_INDEX_URL) \
+		-t $(MCP_IMAGE) mcp
 
 docker-build-mineru-cpu: ## Build the MinerU CPU image
 	docker build $(DOCKER_BUILD_FLAGS) -f docker/mineru-cpu.Dockerfile \
@@ -115,6 +124,10 @@ compose-up: env ## Build and start the stack (make compose-up ENGINE=cpu)
 
 compose-up-offline: env ## Start from preloaded images, no build or pull (offline bundle)
 	$(COMPOSE) up -d --no-build --pull never
+
+compose-up-pull: env ## Pull prebuilt images (IMAGE_PREFIX in .env, e.g. the CNB registry) and start
+	$(COMPOSE) pull
+	$(COMPOSE) up -d --no-build
 
 compose-down: ## Stop the stack (volumes are kept)
 	$(COMPOSE) down

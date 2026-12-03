@@ -7,6 +7,9 @@
 # one ThinkParse reconciler across cards. MinerU is not published on the host.
 # ThinkParse does not load CUDA.
 # Objects default to the shared local volume. Set THINKPARSE_S3_ENDPOINT for an external S3.
+# Prebuilt images: leave IMAGE_PREFIX empty to build locally (make compose-up). To pull
+# the CNB-built images instead, set IMAGE_PREFIX=docker.cnb.cool/<slug>/ and IMAGE_TAG
+# (latest or a v* tag) in .env, docker login to that registry, then make compose-up-pull.
 
 name: thinkparse
 
@@ -74,7 +77,7 @@ x-mineru-gpu: &mineru-gpu
       MINERU_DOWNLOAD_SOURCE: ${MINERU_DOWNLOAD_SOURCE:-modelscope}
       VLLM_BASE_IMAGE: ${MINERU_GPU_BASE_IMAGE:-vllm/vllm-openai:v0.21.0}
       PIP_INDEX_URL: ${PIP_INDEX_URL:-https://pypi.org/simple}
-  image: thinkparse-mineru:${MINERU_VERSION:-4.0.10}-gpu-${MINERU_GPU_TIER:-standard}
+  image: ${IMAGE_PREFIX:-}thinkparse-mineru:${MINERU_VERSION:-4.0.10}-gpu-${MINERU_GPU_TIER:-standard}
   shm_size: ${MINERU_SHM_SIZE:-32gb}
   ipc: host
   entrypoint: ["mineru-kit"]
@@ -123,7 +126,7 @@ services:
         MINERU_DOWNLOAD_SOURCE: ${MINERU_DOWNLOAD_SOURCE:-modelscope}
         CPU_BASE_IMAGE: ${MINERU_CPU_BASE_IMAGE:-python:3.12-slim}
         PIP_INDEX_URL: ${PIP_INDEX_URL:-https://pypi.org/simple}
-    image: thinkparse-mineru:${MINERU_VERSION:-4.0.10}-cpu
+    image: ${IMAGE_PREFIX:-}thinkparse-mineru:${MINERU_VERSION:-4.0.10}-cpu
     environment:
       <<: *mineru-env
       MINERU_MODEL_SMALL_BACKEND: onnx
@@ -193,7 +196,7 @@ services:
       args:
         CONTROL_BASE_IMAGE: ${CONTROL_BASE_IMAGE:-python:3.12-slim}
         PIP_INDEX_URL: ${PIP_INDEX_URL:-https://pypi.org/simple}
-    image: thinkparse-control:2.0
+    image: ${IMAGE_PREFIX:-}thinkparse-control:${IMAGE_TAG:-2.0}
     environment:
       <<: *control-env
       API_PORT: "8000"
@@ -207,7 +210,7 @@ services:
     command: ["python", "-m", "control.gateway"]
 
   reconciler:
-    image: thinkparse-control:2.0
+    image: ${IMAGE_PREFIX:-}thinkparse-control:${IMAGE_TAG:-2.0}
     environment:
       <<: *control-env
     extra_hosts:
@@ -221,7 +224,7 @@ services:
     build:
       context: ../mcp
       dockerfile: Dockerfile
-    image: thinkparse-mcp:0.1.0
+    image: ${IMAGE_PREFIX:-}thinkparse-mcp:${IMAGE_TAG:-0.1.0}
     environment:
       THINKPARSE_BASE_URL: http://gateway:8000
       THINKPARSE_API_KEY: ${THINKPARSE_API_KEY:-}
